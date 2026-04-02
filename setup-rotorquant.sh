@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# setup-codestral-rotorquant.sh
+# setup-rotorquant.sh
 #
 # Builds llama-cpp-turboquant (PlanarQuant/IsoQuant/RotorQuant KV cache) for
-# Apple Silicon, downloads Codestral 22B Q4_K_M GGUF, and serves it with an
-# OpenAI-compatible API on localhost:8080.
+# Apple Silicon, downloads a GGUF model, and serves it with an OpenAI-compatible
+# API. Default model: Qwen3.5-9B Q8_0 (hybrid architecture, up to 128K context).
 #
 # Usage:
-#   chmod +x setup-codestral-rotorquant.sh
-#   ./setup-codestral-rotorquant.sh [setup|serve|perplexity|clean]
+#   chmod +x setup-rotorquant.sh
+#   ./setup-rotorquant.sh [setup|serve|perplexity|clean]
 #
 # Commands:
 #   setup       — Install deps, clone, build, download model (default)
-#   serve       — Start llama-server with PlanarQuant KV cache
+#   serve       — Start llama-server with RotorQuant KV cache
 #   perplexity  — Run perplexity benchmark to validate quality
 #   clean       — Remove build artefacts and cloned repo
 #
 # Environment variables (override defaults):
 #   LLAMA_PORT          — Server port               (default: 8080)
 #   LLAMA_HOST          — Server bind address        (default: 0.0.0.0)
-#   LLAMA_CTX           — Context length             (default: 8192)
-#   LLAMA_CACHE_K       — K-cache type               (default: planar4)
-#   LLAMA_CACHE_V       — V-cache type               (default: f16)
+#   LLAMA_CTX           — Context length             (default: 32768)
+#   LLAMA_CACHE_K       — K-cache type               (default: iso3)
+#   LLAMA_CACHE_V       — V-cache type               (default: iso3)
 #   LLAMA_NGL           — GPU layers to offload      (default: 99)
-#   MODEL_REPO          — HuggingFace repo           (default: bartowski/Codestral-22B-v0.1-GGUF)
-#   MODEL_FILE          — GGUF filename              (default: Codestral-22B-v0.1-Q4_K_M.gguf)
+#   MODEL_REPO          — HuggingFace repo           (default: bartowski/Qwen_Qwen3.5-9B-GGUF)
+#   MODEL_FILE          — GGUF filename              (default: Qwen_Qwen3.5-9B-Q8_0.gguf)
 #   INSTALL_DIR         — Working directory           (default: ~/llama-rotorquant)
 #
 # Requirements: macOS on Apple Silicon (M1/M2/M3/M4), Xcode CLI tools, cmake,
-#               git, Python 3 (for huggingface-cli and perplexity dataset).
+#               git, Python 3 (for hf CLI and perplexity dataset).
 #
 # Tested on: macOS 15 (Sequoia), M4 Pro 24 GB.
 # ==============================================================================
@@ -43,13 +43,13 @@ BUILD_DIR="${REPO_DIR}/build"
 
 LLAMA_PORT="${LLAMA_PORT:-8080}"
 LLAMA_HOST="${LLAMA_HOST:-0.0.0.0}"
-LLAMA_CTX="${LLAMA_CTX:-8192}"
-LLAMA_CACHE_K="${LLAMA_CACHE_K:-planar4}"
-LLAMA_CACHE_V="${LLAMA_CACHE_V:-f16}"
+LLAMA_CTX="${LLAMA_CTX:-32768}"
+LLAMA_CACHE_K="${LLAMA_CACHE_K:-iso3}"
+LLAMA_CACHE_V="${LLAMA_CACHE_V:-iso3}"
 LLAMA_NGL="${LLAMA_NGL:-99}"
 
-MODEL_REPO="${MODEL_REPO:-bartowski/Codestral-22B-v0.1-GGUF}"
-MODEL_FILE="${MODEL_FILE:-Codestral-22B-v0.1-Q4_K_M.gguf}"
+MODEL_REPO="${MODEL_REPO:-bartowski/Qwen_Qwen3.5-9B-GGUF}"
+MODEL_FILE="${MODEL_FILE:-Qwen_Qwen3.5-9B-Q8_0.gguf}"
 
 GIT_REMOTE="https://github.com/johndpope/llama-cpp-turboquant.git"
 GIT_BRANCH="feature/planarquant-kv-cache"
@@ -349,7 +349,7 @@ do_clean() {
 do_help() {
   cat <<'EOF'
 
-Usage: ./setup-codestral-rotorquant.sh [command]
+Usage: ./setup-rotorquant.sh [command]
 
 Commands:
   setup        Install dependencies, build llama.cpp fork, download model
@@ -361,29 +361,35 @@ Commands:
 Environment Variables:
   LLAMA_PORT=8080           Server port
   LLAMA_HOST=0.0.0.0        Bind address
-  LLAMA_CTX=8192            Context window size
-  LLAMA_CACHE_K=planar4     K-cache type (planar3|planar4|iso3|iso4|turbo3|turbo4|f16|q8_0|q4_0)
-  LLAMA_CACHE_V=f16         V-cache type (typically f16 for best quality)
+  LLAMA_CTX=32768           Context window size
+  LLAMA_CACHE_K=iso3        K-cache type (planar3|planar4|iso3|iso4|turbo3|turbo4|f16|q8_0|q4_0)
+  LLAMA_CACHE_V=iso3        V-cache type (iso3 for max compression, f16 for max throughput)
   LLAMA_NGL=99              GPU layers to offload (99 = all)
   MODEL_REPO=...            HuggingFace repo for the GGUF
   MODEL_FILE=...            GGUF filename
   INSTALL_DIR=~/llama-rotorquant  Root directory for everything
 
 Examples:
-  # Default setup + serve
-  ./setup-codestral-rotorquant.sh setup
-  ./setup-codestral-rotorquant.sh serve
+  # Default setup + serve (Qwen3.5-9B Q8_0, 32K context, iso3/iso3)
+  ./setup-rotorquant.sh setup
+  ./setup-rotorquant.sh serve
 
-  # Aggressive 3-bit compression for longer context
-  LLAMA_CACHE_K=iso3 LLAMA_CTX=16384 ./setup-codestral-rotorquant.sh serve
+  # Maximum context — 128K with hybrid architecture
+  LLAMA_CTX=131072 ./setup-rotorquant.sh serve
 
-  # Use a different model (e.g. Qwen3 14B)
-  MODEL_REPO=bartowski/Qwen3-14B-GGUF \
-  MODEL_FILE=Qwen3-14B-Q4_K_M.gguf \
-  ./setup-codestral-rotorquant.sh setup
+  # Fast throughput — iso3 K-cache only, f16 V-cache
+  LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
 
   # Validate quality before committing to a cache type
-  LLAMA_CACHE_K=planar3 ./setup-codestral-rotorquant.sh perplexity
+  ./setup-rotorquant.sh perplexity
+
+  # Change the port
+  LLAMA_PORT=11434 ./setup-rotorquant.sh serve
+
+  # Use a different model
+  MODEL_REPO=bartowski/Codestral-22B-v0.1-GGUF \
+  MODEL_FILE=Codestral-22B-v0.1-Q4_K_M.gguf \
+  ./setup-rotorquant.sh setup
 
 EOF
 }
