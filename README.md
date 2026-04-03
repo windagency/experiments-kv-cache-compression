@@ -243,6 +243,64 @@ The server is compatible with any tool that supports OpenAI-compatible endpoints
 - **Claude Code** — use as a local fallback model
 - **curl / httpx** — direct API calls
 
+## Troubleshooting
+
+### Client timeouts during prompt processing
+
+Long prompts (10K+ tokens) can take 2–4 minutes to process on first submission. Most clients default to 30–60 second timeouts and will cancel the request before the first token is generated. The server is not hanging — it processes prompts in 2,048-token batches and the client gives up before it finishes.
+
+**Increase client timeout** — this is the single most impactful fix:
+
+Continue (VS Code / JetBrains) — in `~/.continue/config.yaml`:
+
+```yaml
+models:
+  - title: Qwen3.5-9B
+    provider: openai
+    model: qwen3.5
+    apiBase: http://localhost:11434/v1
+    requestOptions:
+      timeout: 600
+```
+
+Cody — in VS Code settings:
+
+```json
+"cody.autocomplete.advanced.timeout.multiline": 15000,
+"cody.chat.requestTimeout": 600000
+```
+
+### Slow prompt processing
+
+Increase batch size to reduce the number of processing rounds. The script defaults to `--batch-size 2048 --ubatch-size 512`. For faster prompt ingestion, run the server binary directly with larger batches:
+
+```bash
+~/llama-rotorquant/llama-cpp-turboquant/build/bin/llama-server \
+  -m ~/llama-rotorquant/models/Qwen_Qwen3.5-9B-Q8_0.gguf \
+  --cache-type-k iso3 --cache-type-v iso3 \
+  -c 131072 -ngl 99 --flash-attn on \
+  --batch-size 4096 --ubatch-size 1024 \
+  --host 0.0.0.0 --port 11434 --jinja
+```
+
+Doubling batch size roughly halves prompt processing time at the cost of higher peak memory usage.
+
+### Prompt caching
+
+The server automatically caches processed prompts. The first request in a conversation is slow, but follow-up messages with similar prefixes skip re-processing of cached tokens (visible in the logs as `sim_best = 1.000` and `restored context checkpoint`). This makes multi-turn conversations substantially faster after the initial prompt.
+
+### Thinking mode latency
+
+Qwen3.5 generates `<think>...</think>` blocks by default before responding. These thinking tokens add to generation time. To disable thinking for faster responses when chain-of-thought reasoning isn't needed, add `/no_think` to your system prompt.
+
+### Context length vs responsiveness
+
+If you don't need the full 128K context, reducing `LLAMA_CTX` improves responsiveness. A 15K-token prompt at 32K context processes faster than the same prompt at 128K because the memory allocation and attention computation scale with the configured context window:
+
+```bash
+LLAMA_CTX=32768 ./setup-rotorquant.sh serve
+```
+
 ## Current Limitations
 
 - **Not upstream Ollama yet.** RotorQuant/TurboQuant KV cache support is an [open feature request](https://github.com/ollama/ollama/issues/15051) in Ollama. This script bypasses Ollama entirely by running `llama-server` from a community fork.
@@ -511,6 +569,64 @@ Le serveur est compatible avec tout outil prenant en charge les endpoints OpenAI
 - **Cody** — configurer un fournisseur personnalisé
 - **Claude Code** — utiliser comme modèle local de repli
 - **curl / httpx** — appels API directs
+
+## Dépannage
+
+### Dépassement de délai côté client durant le traitement du prompt
+
+Les prompts longs (10K+ tokens) peuvent nécessiter 2 à 4 minutes de traitement lors de la première soumission. La plupart des clients ont un délai d'attente par défaut de 30 à 60 secondes et annulent la requête avant la génération du premier token. Le serveur ne bloque pas — il traite les prompts par lots de 2 048 tokens et le client abandonne avant la fin.
+
+**Augmenter le délai d'attente du client** — c'est la correction la plus efficace :
+
+Continue (VS Code / JetBrains) — dans `~/.continue/config.yaml` :
+
+```yaml
+models:
+  - title: Qwen3.5-9B
+    provider: openai
+    model: qwen3.5
+    apiBase: http://localhost:11434/v1
+    requestOptions:
+      timeout: 600
+```
+
+Cody — dans les paramètres VS Code :
+
+```json
+"cody.autocomplete.advanced.timeout.multiline": 15000,
+"cody.chat.requestTimeout": 600000
+```
+
+### Traitement lent des prompts
+
+Augmentez la taille des lots pour réduire le nombre de passes de traitement. Le script utilise par défaut `--batch-size 2048 --ubatch-size 512`. Pour un traitement plus rapide, lancez le binaire du serveur directement avec des lots plus importants :
+
+```bash
+~/llama-rotorquant/llama-cpp-turboquant/build/bin/llama-server \
+  -m ~/llama-rotorquant/models/Qwen_Qwen3.5-9B-Q8_0.gguf \
+  --cache-type-k iso3 --cache-type-v iso3 \
+  -c 131072 -ngl 99 --flash-attn on \
+  --batch-size 4096 --ubatch-size 1024 \
+  --host 0.0.0.0 --port 11434 --jinja
+```
+
+Doubler la taille des lots divise approximativement par deux le temps de traitement des prompts, au prix d'une consommation mémoire de pointe plus élevée.
+
+### Mise en cache des prompts
+
+Le serveur met automatiquement en cache les prompts traités. La première requête d'une conversation est lente, mais les messages suivants ayant un préfixe similaire sautent le retraitement des tokens en cache (visible dans les logs sous la forme `sim_best = 1.000` et `restored context checkpoint`). Cela rend les conversations multi-tours nettement plus rapides après le prompt initial.
+
+### Latence du mode réflexion
+
+Qwen3.5 génère par défaut des blocs `<think>...</think>` avant de répondre. Ces tokens de réflexion s'ajoutent au temps de génération. Pour désactiver la réflexion et obtenir des réponses plus rapides lorsque le raisonnement en chaîne n'est pas nécessaire, ajoutez `/no_think` à votre prompt système.
+
+### Longueur du contexte vs réactivité
+
+Si vous n'avez pas besoin du contexte complet de 128K, réduire `LLAMA_CTX` améliore la réactivité. Un prompt de 15K tokens avec un contexte de 32K est traité plus rapidement que le même prompt à 128K, car l'allocation mémoire et le calcul d'attention augmentent avec la taille de la fenêtre de contexte configurée :
+
+```bash
+LLAMA_CTX=32768 ./setup-rotorquant.sh serve
+```
 
 ## Limitations actuelles
 
