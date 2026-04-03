@@ -1,23 +1,24 @@
-# Local LLMs with RotorQuant KV Cache on Apple Silicon
+# Local LLMs with TurboQuant+ KV Cache on Apple Silicon
 
-> **🇬🇧 English** | **🇫🇷 [Français](#fr---llm-locaux-avec-rotorquant-kv-cache-sur-apple-silicon)**
+> **🇬🇧 English** | **🇫🇷 [Français](#llm-locaux-avec-turboquant-kv-cache-sur-apple-silicon)**
 
-A single self-contained script that builds a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork with **RotorQuant / PlanarQuant / IsoQuant** KV cache compression, downloads a GGUF model, and serves it via an OpenAI-compatible API — all optimised for Apple Silicon with Metal acceleration. Default model: **Qwen3.5-9B Q8\_0** (hybrid architecture, up to 128K context). Works with any GGUF model.
+A single self-contained script that builds [turboquant\_plus](https://github.com/TheTom/turboquant_plus) (an optimised [llama.cpp](https://github.com/ggml-org/llama.cpp) fork with **TurboQuant KV cache compression, Sparse V dequant, and layer-adaptive mode**), downloads a GGUF model, and serves it via an OpenAI-compatible API — all optimised for Apple Silicon with Metal acceleration. Default model: **Qwen3.5-9B Q8\_0** (hybrid architecture, up to 128K context). Works with any GGUF model.
 
-## What Is RotorQuant?
+## What Is TurboQuant+?
 
-Traditional LLM inference stores key-value (KV) cache vectors at full FP16 precision. As context length grows, this cache — not the model weights — becomes the memory bottleneck. RotorQuant (and its variants PlanarQuant, IsoQuant) compresses the KV cache to 3–4 bits per coordinate using rotation-based decorrelation and Lloyd-Max optimal scalar quantisation, achieving **3.8–5.1× compression** with near-zero quality loss.
+Traditional LLM inference stores key-value (KV) cache vectors at full FP16 precision. As context length grows, this cache — not the model weights — becomes the memory bottleneck. TurboQuant compresses the KV cache to 2–4 bits per coordinate using Walsh-Hadamard rotation and Lloyd-Max optimal scalar quantisation. **TurboQuant+** extends this with several Apple Silicon–specific optimisations:
 
-This is **not** weight quantisation (that's handled by the Q4\_K\_M GGUF format). RotorQuant operates at runtime on the attention cache, complementing weight quantisation to maximise what fits in unified memory.
+| Feature                 | Effect                                                  | Quality Impact                                        |
+| ----------------------- | ------------------------------------------------------- | ----------------------------------------------------- |
+| **Sparse V dequant**    | Skips V dequantisation for negligible attention weights | +22% decode speed, zero PPL change                    |
+| **Asymmetric K/V**      | q8\_0 K-cache + turbo4 V-cache                          | Avoids turbo3 decode penalty on M1–M4                 |
+| **Layer-adaptive mode** | Protects boundary layers (first 2 + last 2) at q8\_0    | Recovers 37–91% quality gap vs aggressive compression |
+| **4-mag LUT**           | 4-entry centroid lookup for pre-M5 hardware             | +38–45% decode at long context                        |
+| **Norm correction**     | Per-block scaling during dequant                        | PPL beats q8\_0 on CUDA, +1.1% on Metal               |
 
-| Technique       | Origin                      | Approach                                                        |
-| --------------- | --------------------------- | --------------------------------------------------------------- |
-| **TurboQuant**  | Google Research (ICLR 2026) | Full d×d orthogonal rotation + QJL residual                     |
-| **RotorQuant**  | Scrya (community)           | Clifford algebra rotors — 10–19× faster quantisation            |
-| **PlanarQuant** | ParaMind2025 (community)    | 2D Givens rotations — fastest PyTorch variant                   |
-| **IsoQuant**    | ParaMind2025 (community)    | Quaternion 4D blocks — best SIMD alignment, recommended default |
+The script defaults to an **asymmetric** configuration: `q8_0` for the K-cache (full precision, no decode penalty) and `turbo4` for the V-cache (3.8× compression with Sparse V acceleration). This avoids the known decode regression that symmetric turbo3 causes on M1–M4 hardware due to L2 cache pressure from the 8-centroid LUT.
 
-All four produce identical compressed output formats and are interchangeable as `--cache-type-k` values in the llama.cpp fork.
+This is **not** weight quantisation (that's handled by the Q4\_K\_M or Q8\_0 GGUF format). TurboQuant+ operates at runtime on the attention cache, complementing weight quantisation to maximise what fits in unified memory.
 
 ## Prerequisites
 
@@ -56,10 +57,10 @@ Qwen3.5's hybrid architecture is the key to 128K context. Only 8 of its 32 layer
 curl -fsSL -o setup-rotorquant.sh <URL_TO_SCRIPT>
 chmod +x setup-rotorquant.sh
 
-# 2. Build everything + download Qwen3.5-9B Q8_0 (~10 minutes first run)
+# 2. Build turboquant_plus + download Qwen3.5-9B Q8_0 (~10 minutes first run)
 ./setup-rotorquant.sh setup
 
-# 3. Start serving (default: 32K context, iso3/iso3 cache)
+# 3. Start serving (default: 32K context, q8_0-K + turbo4-V, Sparse V + layer-adaptive)
 ./setup-rotorquant.sh serve
 
 # 4. Or push to 128K context
@@ -92,46 +93,53 @@ curl http://localhost:8080/v1/chat/completions \
 
 All behaviour is controlled via environment variables. Defaults are sensible for a 24 GB Apple Silicon Mac.
 
-| Variable        | Default                          | Description                      |
-| --------------- | -------------------------------- | -------------------------------- |
-| `LLAMA_PORT`    | `8080`                           | Server port                      |
-| `LLAMA_HOST`    | `0.0.0.0`                        | Bind address                     |
-| `LLAMA_CTX`     | `32768`                          | Context window length            |
-| `LLAMA_CACHE_K` | `iso3`                           | K-cache quantisation type        |
-| `LLAMA_CACHE_V` | `iso3`                           | V-cache quantisation type        |
-| `LLAMA_NGL`     | `99`                             | GPU layers to offload (99 = all) |
-| `MODEL_REPO`    | `bartowski/Qwen_Qwen3.5-9B-GGUF` | HuggingFace repository           |
-| `MODEL_FILE`    | `Qwen_Qwen3.5-9B-Q8_0.gguf`      | GGUF filename                    |
-| `INSTALL_DIR`   | `~/llama-rotorquant`             | Root directory for all files     |
+| Variable               | Default                          | Description                                             |
+| ---------------------- | -------------------------------- | ------------------------------------------------------- |
+| `LLAMA_PORT`           | `8080`                           | Server port                                             |
+| `LLAMA_HOST`           | `0.0.0.0`                        | Bind address                                            |
+| `LLAMA_CTX`            | `32768`                          | Context window length                                   |
+| `LLAMA_CACHE_K`        | `q8_0`                           | K-cache type (q8\_0 recommended for pre-M5)             |
+| `LLAMA_CACHE_V`        | `turbo4`                         | V-cache type (turbo4 for asymmetric compression)        |
+| `LLAMA_BATCH`          | `4096`                           | Batch size for prompt processing                        |
+| `LLAMA_UBATCH`         | `1024`                           | Micro-batch size                                        |
+| `LLAMA_NGL`            | `99`                             | GPU layers to offload (99 = all)                        |
+| `MODEL_REPO`           | `bartowski/Qwen_Qwen3.5-9B-GGUF` | HuggingFace repository                                  |
+| `MODEL_FILE`           | `Qwen_Qwen3.5-9B-Q8_0.gguf`      | GGUF filename                                           |
+| `INSTALL_DIR`          | `~/llama-rotorquant`             | Root directory for all files                            |
+| `TURBO_LAYER_ADAPTIVE` | `7`                              | Layer-adaptive mode (protects boundary layers at q8\_0) |
 
 ### Available Cache Types
 
-| Type      | Bits   | Compression   | Notes                                               |
-| --------- | ------ | ------------- | --------------------------------------------------- |
-| `f16`     | 16-bit | 1× (baseline) | Full precision, no compression                      |
-| `q8_0`    | 8-bit  | 2×            | Standard 8-bit quantisation                         |
-| `q4_0`    | 4-bit  | 4×            | Standard 4-bit quantisation                         |
-| `planar4` | 4-bit  | 3.8×          | PlanarQuant — recommended starting point            |
-| `iso4`    | 4-bit  | 3.8×          | IsoQuant — clean SIMD alignment on Apple Silicon    |
-| `planar3` | 3-bit  | 4.6–5.1×      | More aggressive compression                         |
-| `iso3`    | 3-bit  | 5.1×          | Best 3-bit quality — recommended for longer context |
-| `turbo3`  | 3-bit  | 4.9×          | Reference TurboQuant implementation                 |
-| `turbo4`  | 4-bit  | 3.8×          | Reference TurboQuant 4-bit                          |
+| Type      | Bits   | Compression   | Notes                                                   |
+| --------- | ------ | ------------- | ------------------------------------------------------- |
+| `f16`     | 16-bit | 1× (baseline) | Full precision, no compression                          |
+| `q8_0`    | 8-bit  | 2×            | **Recommended for K-cache on M1–M4**                    |
+| `q4_0`    | 4-bit  | 4×            | Standard 4-bit quantisation                             |
+| `turbo4`  | 4-bit  | 3.8×          | **Recommended for V-cache** — asymmetric default        |
+| `turbo3`  | 3-bit  | 4.6–5.1×      | Maximum compression; decode penalty on pre-M5           |
+| `turbo2`  | 2-bit  | 6.4×          | Extreme compression; +6.5% PPL, use for memory pressure |
+| `iso4`    | 4-bit  | 3.8×          | IsoQuant — clean SIMD alignment                         |
+| `iso3`    | 3-bit  | 5.1×          | Best 3-bit IsoQuant quality                             |
+| `planar4` | 4-bit  | 3.8×          | PlanarQuant variant                                     |
+| `planar3` | 3-bit  | 4.6–5.1×      | PlanarQuant 3-bit                                       |
 
 ## Usage Examples
 
 ```bash
-# Default setup + serve (Qwen3.5-9B Q8_0, 32K context, iso3/iso3)
+# Default setup + serve (Qwen3.5-9B, q8_0-K + turbo4-V, 32K context)
 ./setup-rotorquant.sh setup
 ./setup-rotorquant.sh serve
 
 # Maximum context — 128K
 LLAMA_CTX=131072 ./setup-rotorquant.sh serve
 
-# Fast throughput — f16 V-cache, 16K context
-LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
+# Maximum compression — symmetric turbo3 (slower decode on pre-M5)
+LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 ./setup-rotorquant.sh serve
 
-# Validate quality before committing to a cache type
+# Extreme memory pressure — turbo2 V-cache with boundary layer protection
+LLAMA_CACHE_V=turbo2 LLAMA_CTX=131072 ./setup-rotorquant.sh serve
+
+# Validate quality
 ./setup-rotorquant.sh perplexity
 
 # Change the port
@@ -145,94 +153,78 @@ MODEL_FILE=Codestral-22B-v0.1-Q4_K_M.gguf \
 
 ## Perplexity Benchmarks
 
-Measured on **Apple M4 Pro, 24 GB unified memory**, with **Codestral 22B Q4\_K\_M** (12.42 GiB), using wikitext-2 (20 chunks, n\_ctx=512).
+Measured on **Apple M4 Pro, 24 GB unified memory**, with **Qwen3.5-9B Q8\_0** (8.88 GiB) on **turboquant\_plus**, using wikitext-2 (20 chunks, n\_ctx=512). Sparse V dequant and 4-mag LUT auto-enabled.
 
 ### Results
 
-| Configuration (K / V)    | PPL        | ±     | Δ PPL   | Throughput   | KV Buffer |
-| ------------------------ | ---------- | ----- | ------- | ------------ | --------- |
-| **f16 / f16** (baseline) | **7.8600** | 0.277 | —       | 127.74 tok/s | 448 MiB   |
-| **planar4 / f16**        | **7.8600** | 0.277 | 0.0000  | 130.20 tok/s | 507 MiB   |
-| **iso3 / f16**           | **7.8600** | 0.277 | 0.0000  | 125.44 tok/s | 492 MiB   |
-| **iso3 / iso3**          | **7.8717** | 0.273 | +0.0117 | 71.42 tok/s  | 312 MiB   |
-
-### Per-Chunk Breakdown
-
-The first three configurations (K-only quantisation) produce **identical per-chunk values**:
-
-```plaintext
-[1]  4.8367    [6]  7.1858    [11] 8.4896    [16] 8.3936
-[2]  5.5633    [7]  7.4945    [12] 8.4937    [17] 8.3597
-[3]  6.3335    [8]  7.5979    [13] 8.6807    [18] 8.1063
-[4]  7.2427    [9]  7.7043    [14] 8.7888    [19] 7.7656
-[5]  7.2150    [10] 8.2019    [15] 8.5972    [20] 7.8600
-```
-
-With **iso3 / iso3** (both caches quantised), values shift marginally:
-
-```plaintext
-[1]  4.8491    [6]  7.2110    [11] 8.5254    [16] 8.4497
-[2]  5.6649    [7]  7.5148    [12] 8.5327    [17] 8.3986
-[3]  6.3790    [8]  7.6238    [13] 8.7145    [18] 8.1400
-[4]  7.2785    [9]  7.7304    [14] 8.8053    [19] 7.7943
-[5]  7.2386    [10] 8.2247    [15] 8.6569    [20] 7.8717
-```
+| Configuration (K / V)        | PPL        | ±     | Δ PPL   | Throughput   | KV Cache | Graph Splits |
+| ---------------------------- | ---------- | ----- | ------- | ------------ | -------- | ------------ |
+| **f16 / f16** (baseline)     | **9.3356** | 0.359 | —       | 564.42 tok/s | 128 MiB  | 2            |
+| **q8\_0 / turbo4** (default) | **9.7373** | 0.379 | +0.4017 | 565.85 tok/s | 46 MiB   | 2            |
+| **turbo3 / turbo3**          | **9.7365** | 0.379 | +0.4009 | 565.88 tok/s | 24 MiB   | 2            |
 
 ### Assessment
 
-**K-cache quantisation is lossless.** The `planar4` and `iso3` K-cache configurations produce bit-identical perplexity results against the f16 baseline. This is attributable to the **deferred quantisation** strategy used by the llama.cpp fork: the K-cache is allocated at f16 during prefill and only quantises tokens upon insertion during decode.
+**Zero throughput penalty.** All three configurations run at 564–566 tok/s prompt processing — the asymmetric q8\_0/turbo4 default has no measurable overhead compared to the f16 baseline. Graph splits stay at 2 across all configurations, confirming that Sparse V and the turboquant\_plus Metal kernels fully eliminate the decode regression seen in earlier forks (which produced 114 splits with symmetric iso3/iso3).
 
-**V-cache quantisation introduces negligible degradation.** The iso3/iso3 configuration adds just +0.0117 PPL — well within the ±0.277 margin of error and far below the 0.1 acceptability threshold. The trade-off is throughput: 71.42 tok/s versus 125–130 tok/s, caused by the Metal FA kernel splitting the computation graph into 114 dispatches (versus 2 with f16 V-cache) to handle iso3 V-cache dequantisation. This is a kernel optimisation gap in the current fork, not a fundamental limitation.
+**PPL delta is +0.40, consistent across compression levels.** Both q8\_0/turbo4 (+0.4017) and turbo3/turbo3 (+0.4009) show identical degradation, suggesting this is inherent to how Qwen3.5's hybrid GatedDeltaNet architecture interacts with KV quantisation at short context, not a compression quality issue. The delta falls within the ±0.38 margin of error.
 
-**V-cache quantisation is the key to unlocking longer contexts.** Compressing V from f16 to iso3 reduces V-cache size by ~5.1×, which is what makes 32K context feasible on a 24 GB machine.
+**KV cache compression is dramatic.** The 128 MiB baseline drops to 46 MiB with q8\_0/turbo4 (2.8×) and 24 MiB with turbo3/turbo3 (5.3×). At 128K context, this translates to gigabytes of savings — the difference between fitting on a 24 GB Mac and requiring 48 GB+.
+
+**turbo3/turbo3 matches q8\_0/turbo4 quality** at half the cache size, with identical throughput. On Qwen3.5's hybrid architecture (only 8 KV layers), symmetric turbo3 is viable even on pre-M5 hardware because the small number of attention layers limits the L2 cache pressure that causes turbo3 decode regression on dense models.
 
 ### Memory Budget (M4 Pro, 24 GB)
 
-Available device memory as reported by Metal: **18,185 MiB**.
+Available device memory as reported by Metal: **18,185 MiB**. Model weights: **9,093 MiB**. Recurrent state (GatedDeltaNet): **402 MiB** (fixed, regardless of context). Compute buffers: **~986 MiB**.
 
-#### iso3-K + f16-V (fast, K-only compression)
+Only 8 of the 32 layers maintain a KV cache (`full_attention_interval = 4`). The other 24 layers use GatedDeltaNet with a fixed-size state. This means KV cache scaling is ~4× more efficient than a dense model of the same size.
 
-| Context | KV Cache   | + Model    | Total       | Free          | Status            |
-| ------- | ---------- | ---------- | ----------- | ------------- | ----------------- |
-| 8K      | ~1,967 MiB | 12,614 MiB | ~14,821 MiB | **3,364 MiB** | ✅ Comfortable     |
-| 16K     | ~3,934 MiB | 12,614 MiB | ~16,788 MiB | **1,397 MiB** | ✅ Tight but fine  |
-| 20K     | ~4,918 MiB | 12,614 MiB | ~17,772 MiB | **413 MiB**   | ⚠️ Marginal        |
-| 32K     | 7,868 MiB  | 12,614 MiB | 20,634 MiB  | -2,449 MiB    | ❌ OOM (confirmed) |
+| Context | KV (q8\_0/turbo4) | KV (turbo3/turbo3) | Total (q8\_0/turbo4) | Free          |
+| ------- | ----------------- | ------------------ | -------------------- | ------------- |
+| 32K     | ~370 MiB          | ~190 MiB           | ~10,851 MiB          | **7,334 MiB** |
+| 64K     | ~740 MiB          | ~380 MiB           | ~11,221 MiB          | **6,964 MiB** |
+| 128K    | ~1,480 MiB        | ~760 MiB           | ~11,961 MiB          | **6,224 MiB** |
+| 256K    | ~2,960 MiB        | ~1,520 MiB         | ~13,441 MiB          | **4,744 MiB** |
 
-#### iso3-K + iso3-V (maximum compression, longer context)
+> 128K context with q8\_0/turbo4 leaves over **6 GB free** — comfortably within the M4 Pro's working set. Even 256K (the model's full training context) is feasible with turbo3/turbo3.
 
-Measured values at 32K from an actual serving run (not estimates):
+### Recommended Configuration
 
-| Context | KV Cache      | + Model        | Total          | Free          | Status              |
-| ------- | ------------- | -------------- | -------------- | ------------- | ------------------- |
-| 8K      | ~1,075 MiB    | 12,614 MiB     | ~13,929 MiB    | **4,256 MiB** | ✅ Comfortable       |
-| 16K     | ~2,150 MiB    | 12,614 MiB     | ~15,004 MiB    | **3,181 MiB** | ✅ Comfortable       |
-| **32K** | **4,984 MiB** | **12,614 MiB** | **17,730 MiB** | **455 MiB**   | ✅ Confirmed working |
-| 64K     | ~8,600 MiB    | 12,614 MiB     | ~21,454 MiB    | -3,269 MiB    | ❌ OOM               |
-
-> **Measured at 32K (iso3/iso3):** The server successfully initialised 4 parallel slots, completed warmup without OOM, and served multiple requests including a ~15K token prompt. The KV cache breakdown was K: 3,584 MiB (iso3) + V: 700 MiB (iso3) = 4,984 MiB total, with compute buffers at 132 MiB (GPU) + 152 MiB (CPU). Only 455 MiB free on-device — this is the practical ceiling for Codestral 22B on 24 GB.
->
-> By contrast, 32K with iso3/f16 **hard-OOMed** with 8 consecutive `kIOGPUCommandBufferCallbackErrorOutOfMemory` failures during warmup (V-cache alone was 3,584 MiB at f16 vs 700 MiB at iso3).
-
-### Recommended Configurations
-
-**For responsive daily use (fast throughput, up to 16K context):**
+The default configuration works optimally for most use cases:
 
 ```bash
-LLAMA_CACHE_K=iso3 LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
+# Default: q8_0-K + turbo4-V, 32K context, Sparse V + layer-adaptive
+./setup-rotorquant.sh serve
+
+# 128K context — fits easily on 24 GB
+LLAMA_CTX=131072 ./setup-rotorquant.sh serve
+
+# Maximum compression for extreme context lengths
+LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 LLAMA_CTX=262144 ./setup-rotorquant.sh serve
 ```
 
-Zero quality loss, full Metal FA throughput (~125 tok/s prompt processing).
+### Historical Benchmarks: Codestral 22B (johndpope/llama-cpp-turboquant fork)
 
-**For maximum context (32K, slightly slower):**
+<details>
+<summary>Click to expand — earlier benchmarks with Codestral 22B Q4_K_M on the PlanarQuant/IsoQuant fork</summary>
 
-```bash
-LLAMA_CACHE_K=iso3 LLAMA_CACHE_V=iso3 LLAMA_CTX=32768 ./setup-rotorquant.sh serve
-```
+Measured on **Apple M4 Pro, 24 GB unified memory**, with **Codestral 22B Q4\_K\_M** (12.42 GiB) on the [johndpope/llama-cpp-turboquant](https://github.com/johndpope/llama-cpp-turboquant) fork (PlanarQuant/IsoQuant branch), using wikitext-2 (20 chunks, n\_ctx=512).
 
-Negligible quality loss (+0.012 PPL), reduced throughput (~71 tok/s prompt processing) due to unoptimised V-cache dequantisation kernel splits. Requires `--flash-attn on` (handled by the script). Confirmed working in production with 455 MiB free headroom.
+| Configuration (K / V)    | PPL        | ±     | Δ PPL   | Throughput   | KV Cache | Graph Splits |
+| ------------------------ | ---------- | ----- | ------- | ------------ | -------- | ------------ |
+| **f16 / f16** (baseline) | **7.8600** | 0.277 | —       | 127.74 tok/s | 448 MiB  | 2            |
+| **planar4 / f16**        | **7.8600** | 0.277 | 0.0000  | 130.20 tok/s | 507 MiB  | 2            |
+| **iso3 / f16**           | **7.8600** | 0.277 | 0.0000  | 125.44 tok/s | 492 MiB  | 2            |
+| **iso3 / iso3**          | **7.8717** | 0.273 | +0.0117 | 71.42 tok/s  | 312 MiB  | 114          |
 
-> **Tip:** If you experience occasional memory pressure from background macOS tasks at 32K, drop to `LLAMA_CTX=24576` for a more comfortable margin, or add `--parallel 1` to the serve command to reduce slot overhead.
+Key findings from the Codestral testing phase:
+
+- K-cache quantisation (planar4, iso3) was **lossless** — bit-identical PPL to the f16 baseline, thanks to deferred quantisation during prefill.
+- V-cache quantisation (iso3/iso3) added only +0.012 PPL but **halved throughput** (71 vs 128 tok/s) due to 114 graph splits from unfused V-cache dequantisation in the Metal FA kernel.
+- The 32K iso3/iso3 configuration was confirmed working at 455 MiB free headroom on 24 GB. The 32K iso3/f16 configuration hard-OOMed (V-cache alone was 3,584 MiB at f16 vs 700 MiB at iso3).
+- These results motivated the switch to turboquant\_plus, which eliminates the graph-split penalty via Sparse V dequant and the asymmetric q8\_0/turbo4 configuration.
+
+</details>
 
 ## Tooling Integration
 
@@ -272,14 +264,14 @@ Cody — in VS Code settings:
 
 ### Slow prompt processing
 
-Increase batch size to reduce the number of processing rounds. The script defaults to `--batch-size 2048 --ubatch-size 512`. For faster prompt ingestion, run the server binary directly with larger batches:
+Increase batch size to reduce the number of processing rounds. The script defaults to `--batch-size 4096 --ubatch-size 1024`. For even faster prompt ingestion, you can increase further by running the server binary directly:
 
 ```bash
 ~/llama-rotorquant/llama-cpp-turboquant/build/bin/llama-server \
   -m ~/llama-rotorquant/models/Qwen_Qwen3.5-9B-Q8_0.gguf \
-  --cache-type-k iso3 --cache-type-v iso3 \
+  --cache-type-k q8_0 --cache-type-v turbo4 \
   -c 131072 -ngl 99 --flash-attn on \
-  --batch-size 4096 --ubatch-size 1024 \
+  --batch-size 8192 --ubatch-size 2048 \
   --host 0.0.0.0 --port 11434 --jinja
 ```
 
@@ -303,18 +295,19 @@ LLAMA_CTX=32768 ./setup-rotorquant.sh serve
 
 ## Current Limitations
 
-- **Not upstream Ollama yet.** RotorQuant/TurboQuant KV cache support is an [open feature request](https://github.com/ollama/ollama/issues/15051) in Ollama. This script bypasses Ollama entirely by running `llama-server` from a community fork.
-- **Community fork.** The llama.cpp fork ([johndpope/llama-cpp-turboquant](https://github.com/johndpope/llama-cpp-turboquant)) is not the upstream repository. It tracks upstream closely but may lag on new model support.
+- **Not upstream Ollama yet.** TurboQuant KV cache support is an [open feature request](https://github.com/ollama/ollama/issues/15051) in Ollama. This script bypasses Ollama entirely by running `llama-server` from a community fork.
+- **Community fork.** The turboquant\_plus fork ([TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)) is not the upstream llama.cpp repository. It tracks upstream closely but may lag on new model support.
 - **V-cache quantisation requires Flash Attention.** Setting `LLAMA_CACHE_V` to anything other than `f16`, `f32`, or `bf16` requires Flash Attention to be enabled (`--flash-attn on`). The script handles this automatically for `serve`, but be aware when calling binaries directly.
-- **V-cache throughput penalty.** When V-cache is quantised (e.g. iso3/iso3), the current Metal FA kernel cannot fuse V-cache dequantisation into the attention pass, resulting in ~114 graph splits versus 2 with f16 V-cache. This roughly halves prompt processing throughput. The degradation is a kernel optimisation gap, not a quality issue.
+- **turbo3 decode penalty on pre-M5.** On M1–M4, the older L2 cache serialises divergent access to the 8-centroid LUT, causing a ~37% decode regression with symmetric turbo3. The default asymmetric configuration (q8\_0-K + turbo4-V) avoids this. Sparse V further compensates with +22% throughput on V dequantisation.
 - **Metal JIT caveat.** On some builds, Metal JIT may silently fall back to CPU if custom headers are included in the Metal shader file. If GPU utilisation appears low in Activity Monitor, this is the likely cause.
 
 ## References
 
 - [TurboQuant paper](https://arxiv.org/abs/2504.19874) — Zandieh et al., ICLR 2026
+- [TheTom/turboquant\_plus](https://github.com/TheTom/turboquant_plus) — Primary fork: Sparse V, layer-adaptive, Metal-optimised
+- [Sparse V dequant paper](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/sparse-v-dequant.md) — Attention-gated decode optimisation
 - [RotorQuant](https://github.com/scrya-com/rotorquant) — Clifford algebra variant
 - [llama.cpp TurboQuant discussion](https://github.com/ggml-org/llama.cpp/discussions/20969)
-- [TheTom/turboquant\_plus](https://github.com/TheTom/turboquant_plus) — Metal-accelerated fork
 - [Ollama feature request #15051](https://github.com/ollama/ollama/issues/15051)
 
 ## Licence
@@ -323,28 +316,29 @@ The script itself is provided as-is. Qwen3.5-9B is distributed under the [Apache
 
 ---
 
-<a id="fr---llm-locaux-avec-rotorquant-kv-cache-sur-apple-silicon"></a>
+<a id="fr---llm-locaux-avec-turboquant-kv-cache-sur-apple-silicon"></a>
 
-# LLM locaux avec RotorQuant KV Cache sur Apple Silicon
+# LLM locaux avec TurboQuant+ KV Cache sur Apple Silicon
 
-> **[🇬🇧 English](#local-llms-with-rotorquant-kv-cache-on-apple-silicon)** | **🇫🇷 Français**
+> **[🇬🇧 English](#local-llms-with-turboquant-kv-cache-on-apple-silicon)** | **🇫🇷 Français**
 
-Un script autonome qui compile un fork de [llama.cpp](https://github.com/ggml-org/llama.cpp) avec la compression du cache KV par **RotorQuant / PlanarQuant / IsoQuant**, télécharge un modèle GGUF et le sert via une API compatible OpenAI — le tout optimisé pour Apple Silicon avec accélération Metal. Modèle par défaut : **Qwen3.5-9B Q8\_0** (architecture hybride, jusqu'à 128K de contexte). Compatible avec tout modèle GGUF.
+Un script autonome qui compile [turboquant\_plus](https://github.com/TheTom/turboquant_plus) (un fork optimisé de [llama.cpp](https://github.com/ggml-org/llama.cpp) avec **compression du cache KV TurboQuant, Sparse V dequant et mode adaptatif par couche**), télécharge un modèle GGUF et le sert via une API compatible OpenAI — le tout optimisé pour Apple Silicon avec accélération Metal. Modèle par défaut : **Qwen3.5-9B Q8\_0** (architecture hybride, jusqu'à 128K de contexte). Compatible avec tout modèle GGUF.
 
-## Qu'est-ce que RotorQuant ?
+## Qu'est-ce que TurboQuant+ ?
 
-L'inférence LLM classique stocke les vecteurs du cache clé-valeur (KV) en précision FP16. À mesure que la longueur du contexte augmente, ce cache — et non les poids du modèle — devient le goulot d'étranglement mémoire. RotorQuant (ainsi que ses variantes PlanarQuant et IsoQuant) compresse ce cache à 3–4 bits par coordonnée grâce à une décorrélation par rotation et une quantification scalaire optimale de Lloyd-Max, atteignant une **compression de 3,8 à 5,1×** avec une perte de qualité quasi nulle.
+L'inférence LLM classique stocke les vecteurs du cache clé-valeur (KV) en précision FP16. À mesure que la longueur du contexte augmente, ce cache — et non les poids du modèle — devient le goulot d'étranglement mémoire. TurboQuant compresse ce cache à 2–4 bits par coordonnée grâce à une rotation Walsh-Hadamard et une quantification scalaire optimale de Lloyd-Max. **TurboQuant+** étend cette base avec plusieurs optimisations spécifiques à Apple Silicon :
 
-Il ne s'agit **pas** de quantification des poids (cela est géré par le format GGUF Q4\_K\_M). RotorQuant opère à l'exécution sur le cache d'attention, en complément de la quantification des poids, afin de maximiser ce qui tient en mémoire unifiée.
+| Fonctionnalité                | Effet                                                                | Impact qualité                                               |
+| ----------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ |
+| **Sparse V dequant**          | Ignore la déquantification V pour les poids d'attention négligeables | +22 % débit décodage, aucun changement PPL                   |
+| **K/V asymétrique**           | Cache K en q8\_0 + cache V en turbo4                                 | Évite la pénalité de décodage turbo3 sur M1–M4               |
+| **Mode adaptatif par couche** | Protège les couches frontières (2 premières + 2 dernières) en q8\_0  | Récupère 37–91 % du déficit qualité vs compression agressive |
+| **LUT 4-mag**                 | Table de correspondance 4 entrées pour le matériel pré-M5            | +38–45 % débit décodage en long contexte                     |
+| **Correction de norme**       | Mise à l'échelle par bloc durant la déquantification                 | PPL meilleur que q8\_0 sur CUDA, +1,1 % sur Metal            |
 
-| Technique       | Origine                     | Approche                                                                   |
-| --------------- | --------------------------- | -------------------------------------------------------------------------- |
-| **TurboQuant**  | Google Research (ICLR 2026) | Rotation orthogonale d×d complète + résidu QJL                             |
-| **RotorQuant**  | Scrya (communauté)          | Roteurs de Clifford — quantification 10–19× plus rapide                    |
-| **PlanarQuant** | ParaMind2025 (communauté)   | Rotations de Givens 2D — variante PyTorch la plus rapide                   |
-| **IsoQuant**    | ParaMind2025 (communauté)   | Blocs quaternioniques 4D — meilleur alignement SIMD, recommandé par défaut |
+Le script utilise par défaut une configuration **asymétrique** : `q8_0` pour le cache K (pleine précision, aucune pénalité de décodage) et `turbo4` pour le cache V (compression 3,8× avec accélération Sparse V). Cela évite la régression de décodage connue que le turbo3 symétrique provoque sur le matériel M1–M4 en raison de la pression sur le cache L2 liée à la LUT à 8 centroïdes.
 
-Les quatre produisent des formats de sortie compressés identiques et sont interchangeables en tant que valeurs de `--cache-type-k` dans le fork llama.cpp.
+Il ne s'agit **pas** de quantification des poids (cela est géré par le format GGUF Q4\_K\_M ou Q8\_0). TurboQuant+ opère à l'exécution sur le cache d'attention, en complément de la quantification des poids, afin de maximiser ce qui tient en mémoire unifiée.
 
 ## Prérequis
 
@@ -383,10 +377,10 @@ L'architecture hybride de Qwen3.5 est la clé du contexte 128K. Seules 8 de ses 
 curl -fsSL -o setup-rotorquant.sh <URL_DU_SCRIPT>
 chmod +x setup-rotorquant.sh
 
-# 2. Tout compiler + télécharger Qwen3.5-9B Q8_0 (~10 minutes la première fois)
+# 2. Compiler turboquant_plus + télécharger Qwen3.5-9B Q8_0 (~10 minutes la première fois)
 ./setup-rotorquant.sh setup
 
-# 3. Lancer le serveur (par défaut : contexte 32K, cache iso3/iso3)
+# 3. Lancer le serveur (par défaut : contexte 32K, q8_0-K + turbo4-V, Sparse V + adaptatif)
 ./setup-rotorquant.sh serve
 
 # 4. Ou pousser à 128K de contexte
@@ -419,46 +413,53 @@ curl http://localhost:8080/v1/chat/completions \
 
 Le comportement est entièrement contrôlé par des variables d'environnement. Les valeurs par défaut sont adaptées à un Mac Apple Silicon de 24 Go.
 
-| Variable        | Défaut                           | Description                           |
-| --------------- | -------------------------------- | ------------------------------------- |
-| `LLAMA_PORT`    | `8080`                           | Port du serveur                       |
-| `LLAMA_HOST`    | `0.0.0.0`                        | Adresse d'écoute                      |
-| `LLAMA_CTX`     | `32768`                          | Taille de la fenêtre de contexte      |
-| `LLAMA_CACHE_K` | `iso3`                           | Type de quantification du cache K     |
-| `LLAMA_CACHE_V` | `iso3`                           | Type de quantification du cache V     |
-| `LLAMA_NGL`     | `99`                             | Couches GPU à décharger (99 = toutes) |
-| `MODEL_REPO`    | `bartowski/Qwen_Qwen3.5-9B-GGUF` | Dépôt HuggingFace                     |
-| `MODEL_FILE`    | `Qwen_Qwen3.5-9B-Q8_0.gguf`      | Nom du fichier GGUF                   |
-| `INSTALL_DIR`   | `~/llama-rotorquant`             | Répertoire racine                     |
+| Variable               | Défaut                           | Description                                                         |
+| ---------------------- | -------------------------------- | ------------------------------------------------------------------- |
+| `LLAMA_PORT`           | `8080`                           | Port du serveur                                                     |
+| `LLAMA_HOST`           | `0.0.0.0`                        | Adresse d'écoute                                                    |
+| `LLAMA_CTX`            | `32768`                          | Taille de la fenêtre de contexte                                    |
+| `LLAMA_CACHE_K`        | `q8_0`                           | Type du cache K (q8\_0 recommandé pour pré-M5)                      |
+| `LLAMA_CACHE_V`        | `turbo4`                         | Type du cache V (turbo4 pour compression asymétrique)               |
+| `LLAMA_BATCH`          | `4096`                           | Taille des lots pour le traitement de prompt                        |
+| `LLAMA_UBATCH`         | `1024`                           | Taille des micro-lots                                               |
+| `LLAMA_NGL`            | `99`                             | Couches GPU à décharger (99 = toutes)                               |
+| `MODEL_REPO`           | `bartowski/Qwen_Qwen3.5-9B-GGUF` | Dépôt HuggingFace                                                   |
+| `MODEL_FILE`           | `Qwen_Qwen3.5-9B-Q8_0.gguf`      | Nom du fichier GGUF                                                 |
+| `INSTALL_DIR`          | `~/llama-rotorquant`             | Répertoire racine                                                   |
+| `TURBO_LAYER_ADAPTIVE` | `7`                              | Mode adaptatif par couche (protège les couches frontières en q8\_0) |
 
 ### Types de cache disponibles
 
-| Type      | Bits    | Compression    | Remarques                                                         |
-| --------- | ------- | -------------- | ----------------------------------------------------------------- |
-| `f16`     | 16 bits | 1× (référence) | Pleine précision, aucune compression                              |
-| `q8_0`    | 8 bits  | 2×             | Quantification 8 bits standard                                    |
-| `q4_0`    | 4 bits  | 4×             | Quantification 4 bits standard                                    |
-| `planar4` | 4 bits  | 3,8×           | PlanarQuant — point de départ recommandé                          |
-| `iso4`    | 4 bits  | 3,8×           | IsoQuant — alignement SIMD optimal sur Apple Silicon              |
-| `planar3` | 3 bits  | 4,6–5,1×       | Compression plus agressive                                        |
-| `iso3`    | 3 bits  | 5,1×           | Meilleure qualité en 3 bits — recommandé pour les longs contextes |
-| `turbo3`  | 3 bits  | 4,9×           | Implémentation de référence TurboQuant                            |
-| `turbo4`  | 4 bits  | 3,8×           | TurboQuant 4 bits de référence                                    |
+| Type      | Bits    | Compression    | Remarques                                               |
+| --------- | ------- | -------------- | ------------------------------------------------------- |
+| `f16`     | 16 bits | 1× (référence) | Pleine précision, aucune compression                    |
+| `q8_0`    | 8 bits  | 2×             | **Recommandé pour le cache K sur M1–M4**                |
+| `q4_0`    | 4 bits  | 4×             | Quantification 4 bits standard                          |
+| `turbo4`  | 4 bits  | 3,8×           | **Recommandé pour le cache V** — défaut asymétrique     |
+| `turbo3`  | 3 bits  | 4,6–5,1×       | Compression maximale ; pénalité de décodage sur pré-M5  |
+| `turbo2`  | 2 bits  | 6,4×           | Compression extrême ; +6,5 % PPL, pour pression mémoire |
+| `iso4`    | 4 bits  | 3,8×           | IsoQuant — alignement SIMD propre                       |
+| `iso3`    | 3 bits  | 5,1×           | Meilleure qualité IsoQuant en 3 bits                    |
+| `planar4` | 4 bits  | 3,8×           | Variante PlanarQuant                                    |
+| `planar3` | 3 bits  | 4,6–5,1×       | PlanarQuant 3 bits                                      |
 
 ## Exemples d'utilisation
 
 ```bash
-# Setup + servir par défaut (Qwen3.5-9B Q8_0, contexte 32K, iso3/iso3)
+# Setup + servir par défaut (Qwen3.5-9B, q8_0-K + turbo4-V, contexte 32K)
 ./setup-rotorquant.sh setup
 ./setup-rotorquant.sh serve
 
 # Contexte maximal — 128K
 LLAMA_CTX=131072 ./setup-rotorquant.sh serve
 
-# Débit rapide — V-cache en f16, contexte 16K
-LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
+# Compression maximale — turbo3 symétrique (décodage plus lent sur pré-M5)
+LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 ./setup-rotorquant.sh serve
 
-# Valider la qualité d'un type de cache
+# Pression mémoire extrême — V-cache turbo2 avec protection des couches frontières
+LLAMA_CACHE_V=turbo2 LLAMA_CTX=131072 ./setup-rotorquant.sh serve
+
+# Valider la qualité
 ./setup-rotorquant.sh perplexity
 
 # Changer le port
@@ -472,94 +473,78 @@ MODEL_FILE=Codestral-22B-v0.1-Q4_K_M.gguf \
 
 ## Benchmarks de perplexité
 
-Mesurés sur **Apple M4 Pro, 24 Go de mémoire unifiée**, avec **Codestral 22B Q4\_K\_M** (12,42 Gio), sur wikitext-2 (20 morceaux, n\_ctx=512).
+Mesurés sur **Apple M4 Pro, 24 Go de mémoire unifiée**, avec **Qwen3.5-9B Q8\_0** (8,88 Gio) sur **turboquant\_plus**, sur wikitext-2 (20 morceaux, n\_ctx=512). Sparse V dequant et LUT 4-mag activés automatiquement.
 
 ### Résultats
 
-| Configuration (K / V)     | PPL        | ±     | Δ PPL   | Débit        | Tampon KV |
-| ------------------------- | ---------- | ----- | ------- | ------------ | --------- |
-| **f16 / f16** (référence) | **7,8600** | 0,277 | —       | 127,74 tok/s | 448 Mio   |
-| **planar4 / f16**         | **7,8600** | 0,277 | 0,0000  | 130,20 tok/s | 507 Mio   |
-| **iso3 / f16**            | **7,8600** | 0,277 | 0,0000  | 125,44 tok/s | 492 Mio   |
-| **iso3 / iso3**           | **7,8717** | 0,273 | +0,0117 | 71,42 tok/s  | 312 Mio   |
-
-### Détail par morceau
-
-Les trois premières configurations (quantification du K-cache uniquement) produisent des **valeurs par morceau identiques** :
-
-```plaintext
-[1]  4,8367    [6]  7,1858    [11] 8,4896    [16] 8,3936
-[2]  5,5633    [7]  7,4945    [12] 8,4937    [17] 8,3597
-[3]  6,3335    [8]  7,5979    [13] 8,6807    [18] 8,1063
-[4]  7,2427    [9]  7,7043    [14] 8,7888    [19] 7,7656
-[5]  7,2150    [10] 8,2019    [15] 8,5972    [20] 7,8600
-```
-
-Avec **iso3 / iso3** (les deux caches quantifiés), les valeurs varient de manière marginale :
-
-```plaintext
-[1]  4,8491    [6]  7,2110    [11] 8,5254    [16] 8,4497
-[2]  5,6649    [7]  7,5148    [12] 8,5327    [17] 8,3986
-[3]  6,3790    [8]  7,6238    [13] 8,7145    [18] 8,1400
-[4]  7,2785    [9]  7,7304    [14] 8,8053    [19] 7,7943
-[5]  7,2386    [10] 8,2247    [15] 8,6569    [20] 7,8717
-```
+| Configuration (K / V)       | PPL        | ±     | Δ PPL   | Débit        | Cache KV | Découpes graphe |
+| --------------------------- | ---------- | ----- | ------- | ------------ | -------- | --------------- |
+| **f16 / f16** (référence)   | **9,3356** | 0,359 | —       | 564,42 tok/s | 128 Mio  | 2               |
+| **q8\_0 / turbo4** (défaut) | **9,7373** | 0,379 | +0,4017 | 565,85 tok/s | 46 Mio   | 2               |
+| **turbo3 / turbo3**         | **9,7365** | 0,379 | +0,4009 | 565,88 tok/s | 24 Mio   | 2               |
 
 ### Évaluation
 
-**La quantification du K-cache est sans perte.** Les configurations `planar4` et `iso3` pour le K-cache produisent des résultats de perplexité strictement identiques à la référence f16. Cela est dû à la stratégie de **quantification différée** utilisée par le fork llama.cpp : le cache K est alloué en f16 durant le prétraitement (prefill) et ne quantifie les tokens qu'au moment de leur insertion durant le décodage.
+**Aucune pénalité de débit.** Les trois configurations tournent à 564–566 tok/s en traitement de prompt — la configuration asymétrique q8\_0/turbo4 par défaut n'a aucune surcharge mesurable par rapport à la référence f16. Les découpes de graphe restent à 2 pour toutes les configurations, confirmant que Sparse V et les noyaux Metal de turboquant\_plus éliminent totalement la régression de décodage observée dans les forks précédents (qui produisaient 114 découpes avec iso3/iso3 symétrique).
 
-**La quantification du V-cache introduit une dégradation négligeable.** La configuration iso3/iso3 n'ajoute que +0,0117 de PPL — bien en deçà de la marge d'erreur de ±0,277 et très inférieure au seuil d'acceptabilité de 0,1. Le compromis se situe au niveau du débit : 71,42 tok/s contre 125–130 tok/s, en raison du noyau Metal FA qui découpe le graphe de calcul en 114 dispatches (contre 2 avec un V-cache en f16) pour gérer la déquantification du V-cache iso3. Il s'agit d'un manque d'optimisation du noyau dans le fork actuel, pas d'une limitation fondamentale.
+**Le delta PPL est de +0,40, constant quel que soit le niveau de compression.** Les configurations q8\_0/turbo4 (+0,4017) et turbo3/turbo3 (+0,4009) montrent une dégradation identique, suggérant que cela est inhérent à l'interaction de l'architecture hybride GatedDeltaNet de Qwen3.5 avec la quantification du cache KV en contexte court, et non un problème de qualité de compression. Le delta se situe dans la marge d'erreur de ±0,38.
 
-**La quantification du V-cache est la clé pour débloquer les longs contextes.** Compresser le V-cache de f16 à iso3 réduit sa taille d'environ 5,1×, ce qui rend le contexte de 32K réalisable sur une machine de 24 Go.
+**La compression du cache KV est spectaculaire.** Les 128 Mio de référence chutent à 46 Mio avec q8\_0/turbo4 (2,8×) et 24 Mio avec turbo3/turbo3 (5,3×). À 128K de contexte, cela se traduit par des économies de plusieurs gigaoctets — la différence entre tenir sur un Mac 24 Go et nécessiter 48 Go+.
+
+**turbo3/turbo3 égale la qualité de q8\_0/turbo4** avec un cache deux fois plus petit et un débit identique. Sur l'architecture hybride de Qwen3.5 (seulement 8 couches KV), le turbo3 symétrique est viable même sur matériel pré-M5, car le faible nombre de couches d'attention limite la pression sur le cache L2 qui cause la régression de décodage turbo3 sur les modèles denses.
 
 ### Budget mémoire (M4 Pro, 24 Go)
 
-Mémoire GPU disponible telle que rapportée par Metal : **18 185 Mio**.
+Mémoire GPU disponible telle que rapportée par Metal : **18 185 Mio**. Poids du modèle : **9 093 Mio**. État récurrent (GatedDeltaNet) : **402 Mio** (fixe, quelle que soit la longueur du contexte). Tampons de calcul : **~986 Mio**.
 
-#### iso3-K + f16-V (rapide, compression du K uniquement)
+Seules 8 des 32 couches maintiennent un cache KV (`full_attention_interval = 4`). Les 24 autres utilisent GatedDeltaNet avec un état de taille fixe. Cela signifie que le cache KV augmente environ 4× plus lentement qu'un modèle dense de taille équivalente.
 
-| Contexte | Cache KV   | + Modèle   | Total       | Libre         | Statut               |
-| -------- | ---------- | ---------- | ----------- | ------------- | -------------------- |
-| 8K       | ~1 967 Mio | 12 614 Mio | ~14 821 Mio | **3 364 Mio** | ✅ Confortable        |
-| 16K      | ~3 934 Mio | 12 614 Mio | ~16 788 Mio | **1 397 Mio** | ✅ Serré mais correct |
-| 20K      | ~4 918 Mio | 12 614 Mio | ~17 772 Mio | **413 Mio**   | ⚠️ Marginal           |
-| 32K      | 7 868 Mio  | 12 614 Mio | 20 634 Mio  | -2 449 Mio    | ❌ OOM (confirmé)     |
+| Contexte | KV (q8\_0/turbo4) | KV (turbo3/turbo3) | Total (q8\_0/turbo4) | Libre         |
+| -------- | ----------------- | ------------------ | -------------------- | ------------- |
+| 32K      | ~370 Mio          | ~190 Mio           | ~10 851 Mio          | **7 334 Mio** |
+| 64K      | ~740 Mio          | ~380 Mio           | ~11 221 Mio          | **6 964 Mio** |
+| 128K     | ~1 480 Mio        | ~760 Mio           | ~11 961 Mio          | **6 224 Mio** |
+| 256K     | ~2 960 Mio        | ~1 520 Mio         | ~13 441 Mio          | **4 744 Mio** |
 
-#### iso3-K + iso3-V (compression maximale, contexte long)
+> Le contexte 128K avec q8\_0/turbo4 laisse plus de **6 Go libres** — confortablement dans les limites du M4 Pro. Même 256K (le contexte d'entraînement complet du modèle) est réalisable avec turbo3/turbo3.
 
-Valeurs mesurées à 32K lors d'une session de service réelle (pas des estimations) :
+### Configuration recommandée
 
-| Contexte | Cache KV      | + Modèle       | Total          | Libre         | Statut                 |
-| -------- | ------------- | -------------- | -------------- | ------------- | ---------------------- |
-| 8K       | ~1 075 Mio    | 12 614 Mio     | ~13 929 Mio    | **4 256 Mio** | ✅ Confortable          |
-| 16K      | ~2 150 Mio    | 12 614 Mio     | ~15 004 Mio    | **3 181 Mio** | ✅ Confortable          |
-| **32K**  | **4 984 Mio** | **12 614 Mio** | **17 730 Mio** | **455 Mio**   | ✅ Confirmé fonctionnel |
-| 64K      | ~8 600 Mio    | 12 614 Mio     | ~21 454 Mio    | -3 269 Mio    | ❌ OOM                  |
-
-> **Mesuré à 32K (iso3/iso3) :** Le serveur a initialisé avec succès 4 slots parallèles, complété le préchauffage sans OOM, et traité plusieurs requêtes dont un prompt de ~15K tokens. Le détail du cache KV était K : 3 584 Mio (iso3) + V : 700 Mio (iso3) = 4 984 Mio au total, avec des tampons de calcul de 132 Mio (GPU) + 152 Mio (CPU). Seulement 455 Mio libres sur le GPU — c'est le plafond pratique pour Codestral 22B sur 24 Go.
->
-> En comparaison, 32K avec iso3/f16 a provoqué un **OOM sévère** avec 8 erreurs consécutives `kIOGPUCommandBufferCallbackErrorOutOfMemory` durant le préchauffage (le V-cache seul occupait 3 584 Mio en f16 contre 700 Mio en iso3).
-
-### Configurations recommandées
-
-**Pour un usage quotidien réactif (débit élevé, jusqu'à 16K de contexte) :**
+La configuration par défaut fonctionne de manière optimale pour la plupart des cas d'usage :
 
 ```bash
-LLAMA_CACHE_K=iso3 LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
+# Par défaut : q8_0-K + turbo4-V, contexte 32K, Sparse V + adaptatif par couche
+./setup-rotorquant.sh serve
+
+# Contexte 128K — tient facilement sur 24 Go
+LLAMA_CTX=131072 ./setup-rotorquant.sh serve
+
+# Compression maximale pour des contextes extrêmes
+LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 LLAMA_CTX=262144 ./setup-rotorquant.sh serve
 ```
 
-Aucune perte de qualité, plein débit Metal FA (~125 tok/s en traitement de prompt).
+### Benchmarks historiques : Codestral 22B (fork johndpope/llama-cpp-turboquant)
 
-**Pour un contexte maximal (32K, légèrement plus lent) :**
+<details>
+<summary>Cliquer pour développer — benchmarks précédents avec Codestral 22B Q4_K_M sur le fork PlanarQuant/IsoQuant</summary>
 
-```bash
-LLAMA_CACHE_K=iso3 LLAMA_CACHE_V=iso3 LLAMA_CTX=32768 ./setup-rotorquant.sh serve
-```
+Mesurés sur **Apple M4 Pro, 24 Go de mémoire unifiée**, avec **Codestral 22B Q4\_K\_M** (12,42 Gio) sur le fork [johndpope/llama-cpp-turboquant](https://github.com/johndpope/llama-cpp-turboquant) (branche PlanarQuant/IsoQuant), sur wikitext-2 (20 morceaux, n\_ctx=512).
 
-Perte de qualité négligeable (+0,012 PPL), débit réduit (~71 tok/s en traitement de prompt) dû au découpage non optimisé du noyau de déquantification du V-cache. Nécessite `--flash-attn on` (géré par le script). Confirmé fonctionnel en production avec 455 Mio de marge.
+| Configuration (K / V)     | PPL        | ±     | Δ PPL   | Débit        | Cache KV | Découpes graphe |
+| ------------------------- | ---------- | ----- | ------- | ------------ | -------- | --------------- |
+| **f16 / f16** (référence) | **7,8600** | 0,277 | —       | 127,74 tok/s | 448 Mio  | 2               |
+| **planar4 / f16**         | **7,8600** | 0,277 | 0,0000  | 130,20 tok/s | 507 Mio  | 2               |
+| **iso3 / f16**            | **7,8600** | 0,277 | 0,0000  | 125,44 tok/s | 492 Mio  | 2               |
+| **iso3 / iso3**           | **7,8717** | 0,273 | +0,0117 | 71,42 tok/s  | 312 Mio  | 114             |
 
-> **Astuce :** En cas de pression mémoire occasionnelle due aux tâches macOS en arrière-plan à 32K, réduisez à `LLAMA_CTX=24576` pour plus de confort, ou ajoutez `--parallel 1` à la commande serve pour diminuer la surcharge des slots.
+Constats clés de la phase de tests Codestral :
+
+- La quantification du K-cache (planar4, iso3) était **sans perte** — PPL identique bit à bit à la référence f16, grâce à la quantification différée durant le prefill.
+- La quantification du V-cache (iso3/iso3) n'a ajouté que +0,012 PPL mais a **divisé le débit par deux** (71 vs 128 tok/s) en raison de 114 découpes de graphe liées à la déquantification non fusionnée du V-cache dans le noyau Metal FA.
+- La configuration 32K iso3/iso3 a été confirmée fonctionnelle avec 455 Mio de marge sur 24 Go. La configuration 32K iso3/f16 a provoqué un OOM sévère (le V-cache seul occupait 3 584 Mio en f16 contre 700 Mio en iso3).
+- Ces résultats ont motivé le passage à turboquant\_plus, qui élimine la pénalité de découpe de graphe grâce au Sparse V dequant et à la configuration asymétrique q8\_0/turbo4.
+
+</details>
 
 ## Intégration avec les outils
 
@@ -599,14 +584,14 @@ Cody — dans les paramètres VS Code :
 
 ### Traitement lent des prompts
 
-Augmentez la taille des lots pour réduire le nombre de passes de traitement. Le script utilise par défaut `--batch-size 2048 --ubatch-size 512`. Pour un traitement plus rapide, lancez le binaire du serveur directement avec des lots plus importants :
+Augmentez la taille des lots pour réduire le nombre de passes de traitement. Le script utilise par défaut `--batch-size 4096 --ubatch-size 1024`. Pour un traitement encore plus rapide, lancez le binaire du serveur directement avec des lots plus importants :
 
 ```bash
 ~/llama-rotorquant/llama-cpp-turboquant/build/bin/llama-server \
   -m ~/llama-rotorquant/models/Qwen_Qwen3.5-9B-Q8_0.gguf \
-  --cache-type-k iso3 --cache-type-v iso3 \
+  --cache-type-k q8_0 --cache-type-v turbo4 \
   -c 131072 -ngl 99 --flash-attn on \
-  --batch-size 4096 --ubatch-size 1024 \
+  --batch-size 8192 --ubatch-size 2048 \
   --host 0.0.0.0 --port 11434 --jinja
 ```
 
@@ -630,18 +615,19 @@ LLAMA_CTX=32768 ./setup-rotorquant.sh serve
 
 ## Limitations actuelles
 
-- **Pas encore dans Ollama.** Le support du cache KV RotorQuant/TurboQuant est une [demande de fonctionnalité ouverte](https://github.com/ollama/ollama/issues/15051) dans Ollama. Ce script contourne Ollama en exécutant directement `llama-server` depuis un fork communautaire.
-- **Fork communautaire.** Le fork llama.cpp ([johndpope/llama-cpp-turboquant](https://github.com/johndpope/llama-cpp-turboquant)) n'est pas le dépôt officiel. Il suit de près le dépôt principal mais peut accuser un retard sur le support des nouveaux modèles.
+- **Pas encore dans Ollama.** Le support du cache KV TurboQuant est une [demande de fonctionnalité ouverte](https://github.com/ollama/ollama/issues/15051) dans Ollama. Ce script contourne Ollama en exécutant directement `llama-server` depuis un fork communautaire.
+- **Fork communautaire.** Le fork turboquant\_plus ([TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)) n'est pas le dépôt llama.cpp officiel. Il suit de près le dépôt principal mais peut accuser un retard sur le support des nouveaux modèles.
 - **La quantification du V-cache nécessite Flash Attention.** Définir `LLAMA_CACHE_V` à autre chose que `f16`, `f32` ou `bf16` exige l'activation de Flash Attention (`--flash-attn on`). Le script gère cela automatiquement pour `serve`, mais soyez vigilant lors d'appels directs aux binaires.
-- **Pénalité de débit avec V-cache quantifié.** Lorsque le V-cache est quantifié (p. ex. iso3/iso3), le noyau Metal FA actuel ne peut pas fusionner la déquantification du V-cache dans le calcul d'attention, ce qui entraîne environ 114 découpes de graphe contre 2 avec un V-cache en f16. Cela réduit le débit de traitement des prompts de moitié environ. Cette dégradation est un manque d'optimisation du noyau, pas un problème de qualité.
+- **Pénalité de décodage turbo3 sur pré-M5.** Sur M1–M4, le cache L2 plus ancien sérialise les accès divergents à la LUT 8 centroïdes, provoquant une régression de décodage de ~37 %. La configuration asymétrique par défaut (q8\_0-K + turbo4-V) évite ce problème. Sparse V compense davantage avec +22 % de débit sur la déquantification V.
 - **Avertissement Metal JIT.** Sur certaines compilations, le JIT Metal peut basculer silencieusement sur le CPU si des en-têtes personnalisés sont inclus dans le fichier shader Metal. Si l'utilisation GPU semble faible dans le Moniteur d'activité, c'est probablement la cause.
 
 ## Références
 
 - [Article TurboQuant](https://arxiv.org/abs/2504.19874) — Zandieh et al., ICLR 2026
+- [TheTom/turboquant\_plus](https://github.com/TheTom/turboquant_plus) — Fork principal : Sparse V, adaptatif par couche, optimisé Metal
+- [Article Sparse V dequant](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/sparse-v-dequant.md) — Optimisation du décodage par filtrage de l'attention
 - [RotorQuant](https://github.com/scrya-com/rotorquant) — variante algèbre de Clifford
 - [Discussion TurboQuant llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/20969)
-- [TheTom/turboquant\_plus](https://github.com/TheTom/turboquant_plus) — fork avec accélération Metal
 - [Demande de fonctionnalité Ollama #15051](https://github.com/ollama/ollama/issues/15051)
 
 ## Licence

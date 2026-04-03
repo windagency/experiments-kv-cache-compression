@@ -2,9 +2,15 @@
 # ==============================================================================
 # setup-rotorquant.sh
 #
-# Builds llama-cpp-turboquant (PlanarQuant/IsoQuant/RotorQuant KV cache) for
-# Apple Silicon, downloads a GGUF model, and serves it with an OpenAI-compatible
-# API. Default model: Qwen3.5-9B Q8_0 (hybrid architecture, up to 128K context).
+# Builds turboquant_plus (TurboQuant + Sparse V + layer-adaptive) for Apple
+# Silicon, downloads a GGUF model, and serves it with an OpenAI-compatible API.
+# Default model: Qwen3.5-9B Q8_0 (hybrid architecture, up to 128K context).
+#
+# Optimisations over vanilla TurboQuant:
+#   - Sparse V dequant: skips negligible attention weights (+22% decode speed)
+#   - Asymmetric K/V: q8_0 K-cache + turbo4 V-cache (avoids pre-M5 decode penalty)
+#   - Layer-adaptive mode: protects quality-sensitive layers at q8_0
+#   - 4-mag LUT: auto-detected on M1–M4 (+38-45% decode at long context)
 #
 # Usage:
 #   chmod +x setup-rotorquant.sh
@@ -12,7 +18,7 @@
 #
 # Commands:
 #   setup       — Install deps, clone, build, download model (default)
-#   serve       — Start llama-server with RotorQuant KV cache
+#   serve       — Start llama-server with TurboQuant+ KV cache
 #   perplexity  — Run perplexity benchmark to validate quality
 #   clean       — Remove build artefacts and cloned repo
 #
@@ -20,8 +26,10 @@
 #   LLAMA_PORT          — Server port               (default: 8080)
 #   LLAMA_HOST          — Server bind address        (default: 0.0.0.0)
 #   LLAMA_CTX           — Context length             (default: 32768)
-#   LLAMA_CACHE_K       — K-cache type               (default: iso3)
-#   LLAMA_CACHE_V       — V-cache type               (default: iso3)
+#   LLAMA_CACHE_K       — K-cache type               (default: q8_0)
+#   LLAMA_CACHE_V       — V-cache type               (default: turbo4)
+#   LLAMA_BATCH         — Batch size for prefill      (default: 4096)
+#   LLAMA_UBATCH        — Micro-batch size            (default: 1024)
 #   LLAMA_NGL           — GPU layers to offload      (default: 99)
 #   MODEL_REPO          — HuggingFace repo           (default: bartowski/Qwen_Qwen3.5-9B-GGUF)
 #   MODEL_FILE          — GGUF filename              (default: Qwen_Qwen3.5-9B-Q8_0.gguf)
@@ -44,18 +52,20 @@ BUILD_DIR="${REPO_DIR}/build"
 LLAMA_PORT="${LLAMA_PORT:-8080}"
 LLAMA_HOST="${LLAMA_HOST:-0.0.0.0}"
 LLAMA_CTX="${LLAMA_CTX:-32768}"
-LLAMA_CACHE_K="${LLAMA_CACHE_K:-iso3}"
-LLAMA_CACHE_V="${LLAMA_CACHE_V:-iso3}"
+LLAMA_CACHE_K="${LLAMA_CACHE_K:-q8_0}"
+LLAMA_CACHE_V="${LLAMA_CACHE_V:-turbo4}"
+LLAMA_BATCH="${LLAMA_BATCH:-4096}"
+LLAMA_UBATCH="${LLAMA_UBATCH:-1024}"
 LLAMA_NGL="${LLAMA_NGL:-99}"
 
 MODEL_REPO="${MODEL_REPO:-bartowski/Qwen_Qwen3.5-9B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-Qwen_Qwen3.5-9B-Q8_0.gguf}"
 
-GIT_REMOTE="https://github.com/johndpope/llama-cpp-turboquant.git"
-GIT_BRANCH="feature/planarquant-kv-cache"
+GIT_REMOTE="https://github.com/TheTom/llama-cpp-turboquant.git"
+GIT_BRANCH="feature/turboquant-kv-cache"
 
 # Valid cache types for reference
-VALID_CACHE_TYPES="f16 q8_0 q4_0 planar3 planar4 iso3 iso4 turbo3 turbo4"
+VALID_CACHE_TYPES="f16 bf16 q8_0 q4_0 q4_1 turbo2 turbo3 turbo4 planar3 planar4 iso3 iso4"
 
 # --------------------------------------------------------------- Colours/Logs
 RED='\033[0;31m'
@@ -234,7 +244,7 @@ do_setup() {
   info "    $0 serve"
   echo ""
   info "  Or with different cache types:"
-  info "    LLAMA_CACHE_K=iso3 LLAMA_CTX=16384 $0 serve"
+  info "    LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 LLAMA_CTX=131072 $0 serve"
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 }
 
@@ -261,15 +271,20 @@ do_serve() {
 
   echo ""
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  info "Starting Codestral 22B with RotorQuant KV cache"
+  info "Starting with TurboQuant+ KV cache (Sparse V + layer-adaptive)"
   echo ""
   info "  Model    : ${MODEL_FILE}"
   info "  K-cache  : ${LLAMA_CACHE_K}"
   info "  V-cache  : ${LLAMA_CACHE_V}"
   info "  Context  : ${LLAMA_CTX}"
+  info "  Batch    : ${LLAMA_BATCH} / ${LLAMA_UBATCH}"
   info "  Endpoint : http://${LLAMA_HOST}:${LLAMA_PORT}/v1/chat/completions"
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo ""
+
+  # Layer-adaptive mode: protects quality-sensitive layers at q8_0
+  # Auto-enabled in turboquant_plus; set explicitly for clarity
+  export TURBO_LAYER_ADAPTIVE="${TURBO_LAYER_ADAPTIVE:-7}"
 
   exec "${server_bin}" \
     -m "${model_path}" \
@@ -278,6 +293,8 @@ do_serve() {
     -c "${LLAMA_CTX}" \
     -ngl "${LLAMA_NGL}" \
     --flash-attn on \
+    --batch-size "${LLAMA_BATCH}" \
+    --ubatch-size "${LLAMA_UBATCH}" \
     --host "${LLAMA_HOST}" \
     --port "${LLAMA_PORT}" \
     --jinja
@@ -321,6 +338,8 @@ print('Dataset saved to ${wiki_file}')
   info "  A PPL increase < 0.1 vs FP16 baseline is acceptable."
   echo ""
 
+  export TURBO_LAYER_ADAPTIVE="${TURBO_LAYER_ADAPTIVE:-7}"
+
   "${ppl_bin}" \
     -m "${model_path}" \
     -f "${wiki_file}" \
@@ -328,6 +347,8 @@ print('Dataset saved to ${wiki_file}')
     -c 512 \
     --chunks 20 \
     --flash-attn on \
+    --batch-size "${LLAMA_BATCH}" \
+    --ubatch-size "${LLAMA_UBATCH}" \
     --cache-type-k "${LLAMA_CACHE_K}" \
     --cache-type-v "${LLAMA_CACHE_V}"
 }
@@ -352,7 +373,7 @@ do_help() {
 Usage: ./setup-rotorquant.sh [command]
 
 Commands:
-  setup        Install dependencies, build llama.cpp fork, download model
+  setup        Install dependencies, build turboquant_plus, download model
   serve        Start the OpenAI-compatible server
   perplexity   Run perplexity benchmark to validate quality
   clean        Remove build artefacts (preserves model files)
@@ -362,25 +383,38 @@ Environment Variables:
   LLAMA_PORT=8080           Server port
   LLAMA_HOST=0.0.0.0        Bind address
   LLAMA_CTX=32768           Context window size
-  LLAMA_CACHE_K=iso3        K-cache type (planar3|planar4|iso3|iso4|turbo3|turbo4|f16|q8_0|q4_0)
-  LLAMA_CACHE_V=iso3        V-cache type (iso3 for max compression, f16 for max throughput)
+  LLAMA_CACHE_K=q8_0        K-cache type (q8_0 recommended for pre-M5)
+  LLAMA_CACHE_V=turbo4      V-cache type (turbo4 for asymmetric compression)
+  LLAMA_BATCH=4096          Batch size for prompt processing
+  LLAMA_UBATCH=1024         Micro-batch size
   LLAMA_NGL=99              GPU layers to offload (99 = all)
   MODEL_REPO=...            HuggingFace repo for the GGUF
   MODEL_FILE=...            GGUF filename
   INSTALL_DIR=~/llama-rotorquant  Root directory for everything
 
+  TURBO_LAYER_ADAPTIVE=7    Layer-adaptive mode (protects last 8 layers at q8_0)
+
+Optimisations (auto-enabled):
+  - Sparse V dequant: skips negligible attention weights (+22% decode speed)
+  - 4-mag LUT: auto-detected on M1-M4 (+38-45% decode at long context)
+  - Layer-adaptive: boundary layers protected at q8_0 for quality
+  - Asymmetric K/V: avoids turbo3 decode penalty on pre-M5 hardware
+
 Examples:
-  # Default setup + serve (Qwen3.5-9B Q8_0, 32K context, iso3/iso3)
+  # Default setup + serve (Qwen3.5-9B, q8_0-K + turbo4-V, 32K context)
   ./setup-rotorquant.sh setup
   ./setup-rotorquant.sh serve
 
-  # Maximum context — 128K with hybrid architecture
+  # Maximum context — 128K
   LLAMA_CTX=131072 ./setup-rotorquant.sh serve
 
-  # Fast throughput — iso3 K-cache only, f16 V-cache
-  LLAMA_CACHE_V=f16 LLAMA_CTX=16384 ./setup-rotorquant.sh serve
+  # Maximum compression — turbo3 V-cache (slower decode on pre-M5)
+  LLAMA_CACHE_V=turbo3 ./setup-rotorquant.sh serve
 
-  # Validate quality before committing to a cache type
+  # Symmetric turbo for maximum compression + memory savings
+  LLAMA_CACHE_K=turbo3 LLAMA_CACHE_V=turbo3 ./setup-rotorquant.sh serve
+
+  # Validate quality
   ./setup-rotorquant.sh perplexity
 
   # Change the port
