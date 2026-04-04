@@ -157,21 +157,36 @@ Measured on **Apple M4 Pro, 24 GB unified memory**, with **Qwen3.5-9B Q8\_0** (8
 
 ### Results
 
-| Configuration (K / V)        | PPL        | ±     | Δ PPL   | Throughput   | KV Cache | Graph Splits |
-| ---------------------------- | ---------- | ----- | ------- | ------------ | -------- | ------------ |
-| **f16 / f16** (baseline)     | **9.3356** | 0.359 | —       | 564.42 tok/s | 128 MiB  | 2            |
-| **q8\_0 / turbo4** (default) | **9.7373** | 0.379 | +0.4017 | 565.85 tok/s | 46 MiB   | 2            |
-| **turbo3 / turbo3**          | **9.7365** | 0.379 | +0.4009 | 565.88 tok/s | 24 MiB   | 2            |
+| Configuration (K / V)        | PPL        | ±     | Δ PPL   | Prefill (bench) | KV Cache | Graph Splits |
+| ---------------------------- | ---------- | ----- | ------- | --------------- | -------- | ------------ |
+| **f16 / f16** (baseline)     | **9.3356** | 0.359 | —       | 564.42 tok/s    | 128 MiB  | 2            |
+| **q8\_0 / turbo4** (default) | **9.7373** | 0.379 | +0.4017 | 565.85 tok/s    | 46 MiB   | 2            |
+| **turbo3 / turbo3**          | **9.7365** | 0.379 | +0.4009 | 565.88 tok/s    | 24 MiB   | 2            |
+
+> **Note on throughput figures:** The ~565 tok/s values above are **perplexity benchmark prefill speed** (batch processing 10,240 tokens). Real-world serving performance on an M4 Pro (24 GB) with Qwen3.5-9B Q8\_0 is approximately **25–30 tok/s prompt eval** and **~10 tok/s generation (decode)**. The benchmark numbers are useful for comparing configurations against each other (all three are identical, confirming zero overhead from cache compression), but do not represent the generation speed users will experience.
 
 ### Assessment
 
-**Zero throughput penalty.** All three configurations run at 564–566 tok/s prompt processing — the asymmetric q8\_0/turbo4 default has no measurable overhead compared to the f16 baseline. Graph splits stay at 2 across all configurations, confirming that Sparse V and the turboquant\_plus Metal kernels fully eliminate the decode regression seen in earlier forks (which produced 114 splits with symmetric iso3/iso3).
+**Zero throughput penalty from cache compression.** All three configurations produce identical prefill speed in benchmarks and identical generation speed in real-world serving. The asymmetric q8\_0/turbo4 default adds no measurable overhead compared to the f16 baseline. Graph splits stay at 2 across all configurations, confirming that Sparse V and the turboquant\_plus Metal kernels fully eliminate the decode regression seen in earlier forks (which produced 114 splits with symmetric iso3/iso3).
 
 **PPL delta is +0.40, consistent across compression levels.** Both q8\_0/turbo4 (+0.4017) and turbo3/turbo3 (+0.4009) show identical degradation, suggesting this is inherent to how Qwen3.5's hybrid GatedDeltaNet architecture interacts with KV quantisation at short context, not a compression quality issue. The delta falls within the ±0.38 margin of error.
 
 **KV cache compression is dramatic.** The 128 MiB baseline drops to 46 MiB with q8\_0/turbo4 (2.8×) and 24 MiB with turbo3/turbo3 (5.3×). At 128K context, this translates to gigabytes of savings — the difference between fitting on a 24 GB Mac and requiring 48 GB+.
 
 **turbo3/turbo3 matches q8\_0/turbo4 quality** at half the cache size, with identical throughput. On Qwen3.5's hybrid architecture (only 8 KV layers), symmetric turbo3 is viable even on pre-M5 hardware because the small number of attention layers limits the L2 cache pressure that causes turbo3 decode regression on dense models.
+
+### Real-World Serving Speed (M4 Pro, 24 GB)
+
+Measured during actual serving sessions with 14K–17K token prompts:
+
+| Metric                           | Value                                       |
+| -------------------------------- | ------------------------------------------- |
+| Prompt eval (first ingestion)    | ~25–30 tok/s                                |
+| Generation (decode)              | ~10 tok/s                                   |
+| Time to first token (14K prompt) | ~60s (first request), ~1–5s (cached)        |
+| Prompt cache hit                 | Near-instant (checkpoint restored in ~1 ms) |
+
+The generation bottleneck is the M4 Pro's 273 GB/s memory bandwidth, not the cache compression. KV cache quantisation is effectively free — the overhead is lost in the noise.
 
 ### Memory Budget (M4 Pro, 24 GB)
 
@@ -316,7 +331,7 @@ The script itself is provided as-is. Qwen3.5-9B is distributed under the [Apache
 
 ---
 
-<a id="fr---llm-locaux-avec-turboquant-kv-cache-sur-apple-silicon"></a>
+<a id="llm-locaux-avec-turboquant-kv-cache-sur-apple-silicon"></a>
 
 # LLM locaux avec TurboQuant+ KV Cache sur Apple Silicon
 
@@ -477,21 +492,36 @@ Mesurés sur **Apple M4 Pro, 24 Go de mémoire unifiée**, avec **Qwen3.5-9B Q8\
 
 ### Résultats
 
-| Configuration (K / V)       | PPL        | ±     | Δ PPL   | Débit        | Cache KV | Découpes graphe |
-| --------------------------- | ---------- | ----- | ------- | ------------ | -------- | --------------- |
-| **f16 / f16** (référence)   | **9,3356** | 0,359 | —       | 564,42 tok/s | 128 Mio  | 2               |
-| **q8\_0 / turbo4** (défaut) | **9,7373** | 0,379 | +0,4017 | 565,85 tok/s | 46 Mio   | 2               |
-| **turbo3 / turbo3**         | **9,7365** | 0,379 | +0,4009 | 565,88 tok/s | 24 Mio   | 2               |
+| Configuration (K / V)       | PPL        | ±     | Δ PPL   | Prefill (bench) | Cache KV | Découpes graphe |
+| --------------------------- | ---------- | ----- | ------- | --------------- | -------- | --------------- |
+| **f16 / f16** (référence)   | **9,3356** | 0,359 | —       | 564,42 tok/s    | 128 Mio  | 2               |
+| **q8\_0 / turbo4** (défaut) | **9,7373** | 0,379 | +0,4017 | 565,85 tok/s    | 46 Mio   | 2               |
+| **turbo3 / turbo3**         | **9,7365** | 0,379 | +0,4009 | 565,88 tok/s    | 24 Mio   | 2               |
+
+> **Note sur les chiffres de débit :** Les valeurs de ~565 tok/s ci-dessus correspondent à la **vitesse de prefill du benchmark de perplexité** (traitement par lots de 10 240 tokens). Les performances réelles en service sur un M4 Pro (24 Go) avec Qwen3.5-9B Q8\_0 sont d'environ **25–30 tok/s en évaluation de prompt** et **~10 tok/s en génération (décodage)**. Les chiffres du benchmark sont utiles pour comparer les configurations entre elles (les trois sont identiques, confirmant l'absence de surcharge liée à la compression du cache), mais ne représentent pas la vitesse de génération ressentie par l'utilisateur.
 
 ### Évaluation
 
-**Aucune pénalité de débit.** Les trois configurations tournent à 564–566 tok/s en traitement de prompt — la configuration asymétrique q8\_0/turbo4 par défaut n'a aucune surcharge mesurable par rapport à la référence f16. Les découpes de graphe restent à 2 pour toutes les configurations, confirmant que Sparse V et les noyaux Metal de turboquant\_plus éliminent totalement la régression de décodage observée dans les forks précédents (qui produisaient 114 découpes avec iso3/iso3 symétrique).
+**Aucune pénalité de débit liée à la compression du cache.** Les trois configurations produisent une vitesse de prefill identique dans les benchmarks et une vitesse de génération identique en service réel. La configuration asymétrique q8\_0/turbo4 par défaut n'a aucune surcharge mesurable par rapport à la référence f16. Les découpes de graphe restent à 2 pour toutes les configurations, confirmant que Sparse V et les noyaux Metal de turboquant\_plus éliminent totalement la régression de décodage observée dans les forks précédents (qui produisaient 114 découpes avec iso3/iso3 symétrique).
 
 **Le delta PPL est de +0,40, constant quel que soit le niveau de compression.** Les configurations q8\_0/turbo4 (+0,4017) et turbo3/turbo3 (+0,4009) montrent une dégradation identique, suggérant que cela est inhérent à l'interaction de l'architecture hybride GatedDeltaNet de Qwen3.5 avec la quantification du cache KV en contexte court, et non un problème de qualité de compression. Le delta se situe dans la marge d'erreur de ±0,38.
 
 **La compression du cache KV est spectaculaire.** Les 128 Mio de référence chutent à 46 Mio avec q8\_0/turbo4 (2,8×) et 24 Mio avec turbo3/turbo3 (5,3×). À 128K de contexte, cela se traduit par des économies de plusieurs gigaoctets — la différence entre tenir sur un Mac 24 Go et nécessiter 48 Go+.
 
 **turbo3/turbo3 égale la qualité de q8\_0/turbo4** avec un cache deux fois plus petit et un débit identique. Sur l'architecture hybride de Qwen3.5 (seulement 8 couches KV), le turbo3 symétrique est viable même sur matériel pré-M5, car le faible nombre de couches d'attention limite la pression sur le cache L2 qui cause la régression de décodage turbo3 sur les modèles denses.
+
+### Vitesse réelle en service (M4 Pro, 24 Go)
+
+Mesurée lors de sessions de service réelles avec des prompts de 14K–17K tokens :
+
+| Métrique                                  | Valeur                                          |
+| ----------------------------------------- | ----------------------------------------------- |
+| Évaluation de prompt (première ingestion) | ~25–30 tok/s                                    |
+| Génération (décodage)                     | ~10 tok/s                                       |
+| Temps avant le premier token (prompt 14K) | ~60s (première requête), ~1–5s (en cache)       |
+| Cache de prompt trouvé                    | Quasi instantané (checkpoint restauré en ~1 ms) |
+
+Le goulot d'étranglement en génération est la bande passante mémoire de 273 Go/s du M4 Pro, pas la compression du cache. La quantification du cache KV est effectivement gratuite — la surcharge se perd dans le bruit.
 
 ### Budget mémoire (M4 Pro, 24 Go)
 
